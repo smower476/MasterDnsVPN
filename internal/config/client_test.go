@@ -183,7 +183,7 @@ func TestLoadClientConfigRejectsInvalidResolverBalancingStrategy(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(`
 PROTOCOL_TYPE = "SOCKS5"
 DOMAINS = ["v.domain.com"]
-RESOLVER_BALANCING_STRATEGY = 10
+RESOLVER_BALANCING_STRATEGY = 11
 DATA_ENCRYPTION_METHOD = 1
 ENCRYPTION_KEY = "secret"
 `), 0o644); err != nil {
@@ -262,6 +262,26 @@ ENCRYPTION_KEY = "secret"
 	}
 	if cfg6.ResolverBalancingStrategy != 6 {
 		t.Fatalf("expected strategy 6, got %d", cfg6.ResolverBalancingStrategy)
+	}
+
+	// 4. Explicit strategy 10 (CongestionAware) is preserved
+	configPath10 := filepath.Join(dir, "strategy10.toml")
+	if err := os.WriteFile(configPath10, []byte(`
+PROTOCOL_TYPE = "SOCKS5"
+DOMAINS = ["v.domain.com"]
+RESOLVERS_FILE_PATH = "client_resolvers.txt"
+RESOLVER_BALANCING_STRATEGY = 10
+DATA_ENCRYPTION_METHOD = 1
+ENCRYPTION_KEY = "secret"
+`), 0o644); err != nil {
+		t.Fatalf("WriteFile config failed: %v", err)
+	}
+	cfg10, err := LoadClientConfig(configPath10)
+	if err != nil {
+		t.Fatalf("LoadClientConfig failed: %v", err)
+	}
+	if cfg10.ResolverBalancingStrategy != 10 {
+		t.Fatalf("expected strategy 10, got %d", cfg10.ResolverBalancingStrategy)
 	}
 }
 

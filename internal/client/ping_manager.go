@@ -92,8 +92,7 @@ func (p *PingManager) NotifyPacket(packetType uint8, isInbound bool) {
 }
 
 func (p *PingManager) wake(now int64) {
-	// Throttle wakeups to at most once per 100ms to reduce CPU overhead in high traffic
-	if now-p.lastWokeAt.Load() < int64(100*time.Millisecond) {
+	if now-p.lastWokeAt.Load() < int64(20*time.Millisecond) {
 		return
 	}
 	p.lastWokeAt.Store(now)
@@ -179,8 +178,8 @@ func (p *PingManager) pingLoop() {
 		}
 
 		checkInterval := interval / 2
-		if checkInterval < 100*time.Millisecond {
-			checkInterval = 100 * time.Millisecond
+		if checkInterval < 15*time.Millisecond {
+			checkInterval = 15 * time.Millisecond
 		}
 		if checkInterval > 1*time.Second {
 			checkInterval = 1 * time.Second

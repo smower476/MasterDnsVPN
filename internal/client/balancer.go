@@ -34,6 +34,7 @@ const (
 	BalancingLeastLossTopRandom     = 7
 	BalancingLeastLossTopRoundRobin = 8
 	BalancingCommonScore            = 9
+	BalancingCongestionAware        = 10
 	BalancingDefault                = BalancingCommonScore
 )
 
@@ -127,6 +128,8 @@ type connectionStats struct {
 	lost            atomic.Uint64
 	rttMicrosSum    atomic.Uint64
 	rttCount        atomic.Uint64
+	ewmaRTTMicros   atomic.Uint64
+	inflight        atomic.Int64
 	windowStartedAt atomic.Int64 // UnixNano
 	windowSent      atomic.Uint32
 	windowLost      atomic.Uint32
@@ -255,7 +258,6 @@ func (b *Balancer) SetConnections(connections []*Connection) {
 		} else {
 			clear(shard.pending)
 		}
-		shard.mu.Unlock()
 	}
 	b.pendingOverflow.Store(false)
 	b.pendingSize.Store(0)
@@ -265,11 +267,13 @@ func (b *Balancer) SetConnections(connections []*Connection) {
 	} else {
 		clear(b.streamRoutes)
 	}
-	b.mu.Unlock()
-
 	if b.pool != nil {
 		b.pool.SetConnections(connections)
 	}
+	for i := len(b.pendingShards) - 1; i >= 0; i-- {
+		b.pendingShards[i].mu.Unlock()
+	}
+	b.mu.Unlock()
 }
 
 func (b *Balancer) ActiveCount() int {
@@ -554,8 +558,22 @@ func (b *Balancer) ReportSuccess(serverKey string, rtt time.Duration) {
 	stats.acked.Add(1)
 	stats.observeSuccess(rtt, time.Now())
 	if rtt > 0 {
-		stats.rttMicrosSum.Add(uint64(rtt / time.Microsecond))
+		us := uint64(rtt / time.Microsecond)
+		if us == 0 {
+			us = 1
+		}
+		stats.rttMicrosSum.Add(us)
 		stats.rttCount.Add(1)
+		for {
+			prev := stats.ewmaRTTMicros.Load()
+			next := us
+			if prev > 0 {
+				next = (prev*7 + us) / 8
+			}
+			if stats.ewmaRTTMicros.CompareAndSwap(prev, next) {
+				break
+			}
+		}
 	}
 	stats.applyHalfLife()
 	b.pool.notifyRankingsChanged()
@@ -806,7 +824,7 @@ func (b *Balancer) TrackResolverSend(
 
 	shard := b.pendingShardForKey(key)
 	shard.mu.Lock()
-	_, exists := shard.pending[key]
+	prev, exists := shard.pending[key]
 	if int(b.pendingSize.Load()) >= resolverPendingSoftCap {
 		b.pendingOverflow.Store(true)
 		b.setNextPendingSweepLocked(sentAt)
@@ -819,11 +837,31 @@ func (b *Balancer) TrackResolverSend(
 		b.pendingSize.Add(1)
 	}
 	b.schedulePendingSweepAt(sentAt.Add(requestTimeout))
+	if exists && !prev.timedOut && prev.serverKey != "" {
+		b.decInflight(prev.serverKey)
+	}
+	b.incInflight(serverKey)
 	shard.mu.Unlock()
-
 	b.ReportSend(serverKey)
 	if stats := b.statsForKey(serverKey); stats != nil {
 		stats.recordWindowSend(sentAt, window)
+	}
+}
+
+func (b *Balancer) incInflight(serverKey string) {
+	if stats := b.statsForKey(serverKey); stats != nil {
+		stats.inflight.Add(1)
+	}
+}
+
+func (b *Balancer) decInflight(serverKey string) {
+	if stats := b.statsForKey(serverKey); stats != nil {
+		for {
+			current := stats.inflight.Load()
+			if current <= 0 || stats.inflight.CompareAndSwap(current, current-1) {
+				return
+			}
+		}
 	}
 }
 
@@ -854,6 +892,9 @@ func (b *Balancer) TrackResolverSuccess(
 	if ok {
 		delete(shard.pending, key)
 		b.pendingSize.Add(-1)
+		if !sample.timedOut {
+			b.decInflight(sample.serverKey)
+		}
 	}
 	shard.mu.Unlock()
 
@@ -897,6 +938,9 @@ func (b *Balancer) TrackResolverFailure(
 	if ok {
 		delete(shard.pending, key)
 		b.pendingSize.Add(-1)
+		if !sample.timedOut {
+			b.decInflight(sample.serverKey)
+		}
 	}
 	shard.mu.Unlock()
 
@@ -970,6 +1014,7 @@ func (b *Balancer) ResetServerStats(serverKey string) {
 	stats.lost.Store(0)
 	stats.rttMicrosSum.Store(0)
 	stats.rttCount.Store(0)
+	stats.ewmaRTTMicros.Store(0)
 	stats.resetObservations()
 }
 
@@ -1588,6 +1633,7 @@ func (b *Balancer) prunePendingLocked(pending map[balancerResolverSampleKey]bala
 				sample.evictAfter = sample.timedOutAt.Add(lateGrace)
 				pending[key] = sample
 				if sample.serverKey != "" {
+					b.decInflight(sample.serverKey)
 					timeoutObservations = append(timeoutObservations, balancerTimeoutObservation{
 						serverKey: sample.serverKey,
 						at:        sample.timedOutAt,
@@ -1635,9 +1681,12 @@ func (b *Balancer) evictSomePendingGlobal(evictCount int) {
 		for i := 0; i < resolverPendingShardCount && evictCount > 0; i++ {
 			shard := &b.pendingShards[(start+i)%resolverPendingShardCount]
 			shard.mu.Lock()
-			for key := range shard.pending {
+			for key, sample := range shard.pending {
 				delete(shard.pending, key)
 				b.pendingSize.Add(-1)
+				if !sample.timedOut && sample.serverKey != "" {
+					b.decInflight(sample.serverKey)
+				}
 				evictCount--
 				removedAny = true
 				break
@@ -2133,6 +2182,8 @@ func (b *Balancer) strategyCandidatePoolLocked(active []Connection, excludeKey s
 			return nil, poolPickRandom, true
 		}
 		return b.leastLossTopTierCandidatesLocked(active, excludeKey), poolPickRandom, true
+	case BalancingCongestionAware:
+		return b.congestionAwareCandidatesLocked(active, excludeKey), poolPickRoundRobin, true
 	case BalancingLeastLossTopRoundRobin:
 		if !b.hasLossSignalLocked(active) {
 			return nil, poolPickRoundRobin, true
@@ -2329,6 +2380,82 @@ func (b *Balancer) leastLossTopTierCandidatesLocked(active []Connection, exclude
 	return selected
 }
 
+func (b *Balancer) congestionAwareCandidatesLocked(active []Connection, excludeKey string) []Connection {
+	if len(active) == 0 {
+		return nil
+	}
+	epInflight := make(map[EndpointKey]int64, len(active))
+	for _, conn := range active {
+		if stats := b.statsForKey(conn.Key); stats != nil {
+			if cur := stats.inflight.Load(); cur > 0 {
+				epInflight[conn.EndpointKey()] += cur
+			}
+		}
+	}
+
+	type scored struct {
+		conn Connection
+		cost uint64
+	}
+	items := make([]scored, 0, len(active))
+	minCost := ^uint64(0)
+	for _, conn := range active {
+		if excludeKey != "" && conn.Key == excludeKey {
+			continue
+		}
+		var inf int64
+		if cur := epInflight[conn.EndpointKey()]; cur > 0 {
+			inf = cur
+		}
+		rttMs := uint64(80)
+		lossFactor := uint64(10)
+		if stats := b.statsForKey(conn.Key); stats != nil {
+			if ewma := stats.ewmaRTTMicros.Load(); ewma > 0 {
+				rttMs = ewma / 1000
+			} else {
+				obs := stats.evaluationObservations()
+				if obs.QualificationRTT > 0 {
+					rttMs = uint64(obs.QualificationRTT / time.Millisecond)
+				}
+			}
+			obs := stats.evaluationObservations()
+			if obs.LiveSentCount >= 20 && obs.LiveLostCount > 0 {
+				lossPermille := (obs.LiveLostCount * 1000) / obs.LiveSentCount
+				penalty := lossPermille / 20
+				if penalty > 200 {
+					penalty = 200
+				}
+				lossFactor += penalty
+			}
+		}
+		if rttMs < 15 {
+			rttMs = 15
+		}
+		if rttMs > 2000 {
+			rttMs = 2000
+		}
+		cost := (rttMs + uint64(inf)*12) * lossFactor
+		if cost < minCost {
+			minCost = cost
+		}
+		items = append(items, scored{conn: conn, cost: cost})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	cutoff := minCost + 1
+	if step := minCost / 16; step > 1 {
+		cutoff = minCost + step
+	}
+	out := make([]Connection, 0, len(items))
+	for _, item := range items {
+		if item.cost <= cutoff {
+			out = append(out, item.conn)
+		}
+	}
+	return out
+}
+
 func (b *Balancer) lossScoreLocked(conn Connection) uint64 {
 	stats := b.statsForKey(conn.Key)
 	if stats == nil {
@@ -2393,13 +2520,9 @@ func (s *connectionStats) applyHalfLife() {
 
 	sent := s.sent.Load()
 	acked := s.acked.Load()
-	lost := s.lost.Load()
-	rttCount := s.rttCount.Load()
 
 	if sent <= connectionStatsHalfLifeThreshold &&
-		acked <= connectionStatsHalfLifeThreshold &&
-		lost <= connectionStatsHalfLifeThreshold &&
-		rttCount <= connectionStatsHalfLifeThreshold {
+		acked <= connectionStatsHalfLifeThreshold {
 		return
 	}
 

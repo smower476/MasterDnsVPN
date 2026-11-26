@@ -55,6 +55,8 @@ func (c *Client) dialUDPResolver(ctx context.Context, resolverLabel string) (*ne
 		_ = conn.Close()
 		return nil, fmt.Errorf("unexpected udp resolver connection type %T", conn)
 	}
+	_ = udpConn.SetReadBuffer(4 << 20)
+	_ = udpConn.SetWriteBuffer(4 << 20)
 	return udpConn, nil
 }
 
@@ -71,5 +73,7 @@ func (c *Client) listenUDPProtected(ctx context.Context, address string) (*net.U
 		_ = packetConn.Close()
 		return nil, fmt.Errorf("unexpected udp listener connection type %T", packetConn)
 	}
+	_ = udpConn.SetReadBuffer(4 << 20)
+	_ = udpConn.SetWriteBuffer(4 << 20)
 	return udpConn, nil
 }
